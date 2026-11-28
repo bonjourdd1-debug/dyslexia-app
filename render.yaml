@@ -1,0 +1,18 @@
+# نشر على Render (Blueprint). الخطة المجانية: بيانات مؤقتة وتُعاد حسابات العرض عند كل إقلاع.
+services:
+  - type: web
+    name: dyslexia-app
+    runtime: docker
+    plan: free
+    envVars:
+      - key: AUTO_SEED            # ينشئ حسابات العرض التجريبية عند أول إقلاع (مناسب للمسابقة)
+        value: "1"
+      - key: ANTHROPIC_API_KEY    # أدخله من لوحة Render، لا تكتبه هنا
+        sync: false
+      - key: TEACHER_CODE
+        sync: false
+      - key: SPECIALIST_CODE
+        sync: false
+# للاستخدام الفعلي مع بيانات دائمة: غيّر plan إلى خطة مدفوعة وأضف:
+#    disk: { name: data, mountPath: /data, sizeGB: 1 }
+# وأزل AUTO_SEED. تحقق من الأسعار الحالية في صفحة Render.
