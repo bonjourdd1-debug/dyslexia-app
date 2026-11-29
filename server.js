@@ -24,9 +24,10 @@ addCol('users', 'guest_group', 'TEXT'); addCol('students', 'grp', 'TEXT');
 
 /* رموز الدعوة للمعلمين والأخصائيين: تُولَّد مرة واحدة وتُطبع في الطرفية */
 const setting = (k, mk) => { const r = db.prepare('SELECT v FROM settings WHERE k=?').get(k); if (r) return r.v; const v = mk(); db.prepare('INSERT INTO settings VALUES(?,?)').run(k, v); return v; };
+const normCode = v => String(v ?? '').replace(/\s+/g, '').toUpperCase();   // يتجاهل المسافات وحالة الأحرف
 const INVITE = {
-  teacher: process.env.TEACHER_CODE || setting('teacher_code', () => crypto.randomBytes(4).toString('hex').toUpperCase()),
-  specialist: process.env.SPECIALIST_CODE || setting('specialist_code', () => crypto.randomBytes(4).toString('hex').toUpperCase())
+  teacher: normCode(process.env.TEACHER_CODE) || setting('teacher_code', () => crypto.randomBytes(4).toString('hex').toUpperCase()),
+  specialist: normCode(process.env.SPECIALIST_CODE) || setting('specialist_code', () => crypto.randomBytes(4).toString('hex').toUpperCase())
 };
 
 /* ---------- أدوات ---------- */
@@ -335,7 +336,7 @@ const routes = {
     const name = str(b.name, 80).trim(), role = b.role, pw = str(b.password, 200);
     if (!name || !ROLES.includes(role)) return [400, { error: 'بيانات غير صحيحة' }];
     if (pw.length < 6) return [400, { error: 'كلمة المرور 6 أحرف على الأقل' }];
-    if ((role === 'teacher' || role === 'specialist') && !safeEq(str(b.code, 40).toUpperCase(), INVITE[role])) return [403, { error: 'رمز الدعوة غير صحيح' }];
+    if ((role === 'teacher' || role === 'specialist') && !safeEq(normCode(str(b.code, 40)), INVITE[role])) return [403, { error: 'رمز الدعوة غير صحيح' }];
     let student = null;
     if (role === 'parent') { student = db.prepare('SELECT skey FROM students WHERE code=? AND grp IS NULL').get(str(b.code, 12)); if (!student) return [400, { error: 'رمز ربط الطفل غير صحيح (تجده في حساب التلميذ)' }]; }
     if (db.prepare('SELECT 1 FROM users WHERE name=? AND role=?').get(name, role)) return [409, { error: 'هذا الاسم مسجّل مسبقًا في هذه المساحة' }];
