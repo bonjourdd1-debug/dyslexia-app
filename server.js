@@ -16,7 +16,11 @@ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT 
 CREATE TABLE IF NOT EXISTS students(skey TEXT PRIMARY KEY, user_id INTEGER UNIQUE REFERENCES users(id) ON DELETE CASCADE, code TEXT UNIQUE NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS guardians(parent_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, skey TEXT NOT NULL REFERENCES students(skey) ON DELETE CASCADE, PRIMARY KEY(parent_id, skey));
 CREATE TABLE IF NOT EXISTS reset_codes(user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, expires INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS guests(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires INTEGER NOT NULL, ai_used INTEGER NOT NULL DEFAULT 0);`);
+/* ترحيل قواعد البيانات القديمة: أعمدة عزل الزوّار (guest_group للحسابات، grp للتلاميذ). NULL = بيانات حقيقية */
+const addCol = (t, c, def) => { if (!db.prepare(`PRAGMA table_info(${t})`).all().some(r => r.name === c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${def}`); };
+addCol('users', 'guest_group', 'TEXT'); addCol('students', 'grp', 'TEXT');
 
 /* رموز الدعوة للمعلمين والأخصائيين: تُولَّد مرة واحدة وتُطبع في الطرفية */
 const setting = (k, mk) => { const r = db.prepare('SELECT v FROM settings WHERE k=?').get(k); if (r) return r.v; const v = mk(); db.prepare('INSERT INTO settings VALUES(?,?)').run(k, v); return v; };
@@ -43,15 +47,21 @@ function throttled(ip) { const t = tries.get(ip) || { n: 0, at: now() }; if (now
 /* ---------- المستخدم الحالي ---------- */
 function authUser(req) {
   const m = /^Bearer (\S+)$/.exec(req.headers.authorization || ''); if (!m) return null;
-  const row = db.prepare('SELECT u.id,u.name,u.role,s.expires FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?').get(sha(m[1]));
+  const row = db.prepare('SELECT u.id,u.name,u.role,u.guest_group,s.expires FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?').get(sha(m[1]));
   if (!row || row.expires < now()) return null; return row;
 }
-function startSession(userId) {
+function startSession(userId, expires = now() + 7 * 864e5) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(sha(token), userId, now() + 7 * 864e5); return token;
+  db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(sha(token), userId, expires); return token;
 }
 function userPayload(u) { return { ...userBase(u), ai: !!AI_KEY }; }
-function userBase(u) { const s = u.role === 'student' ? db.prepare('SELECT skey FROM students WHERE user_id=?').get(u.id) : null; return { id: u.id, name: u.name, role: u.role, studentKey: s?.skey || '' }; }
+function userBase(u) {
+  const s = u.role === 'student' ? db.prepare('SELECT skey FROM students WHERE user_id=?').get(u.id) : null;
+  const g = u.guest_group ? db.prepare('SELECT expires FROM guests WHERE id=?').get(u.guest_group) : null;
+  return { id: u.id, name: u.name, role: u.role, studentKey: s?.skey || '', guest: !!u.guest_group, guestUntil: g?.expires || 0 };
+}
+/* الزائر لا يرى إلا بيانات مساحته التجريبية، والحسابات الحقيقية لا ترى بيانات الزوّار */
+const grpOf = u => u.guest_group || null;
 
 /* ---------- ما يراه كل دور وما يكتبه ---------- */
 const guardianNames = skey => db.prepare('SELECT u.name FROM guardians g JOIN users u ON u.id=g.parent_id WHERE g.skey=?').all(skey).map(r => r.name);
@@ -120,18 +130,18 @@ function merge(role, user, cur, inc) {
   return next;
 }
 function canAccess(user, skey) {
-  if (user.role === 'teacher' || user.role === 'specialist') return true;
+  if (user.role === 'teacher' || user.role === 'specialist') return !!db.prepare('SELECT 1 FROM students WHERE skey=? AND grp IS ?').get(skey, grpOf(user));
   if (user.role === 'student') return !!db.prepare('SELECT 1 FROM students WHERE skey=? AND user_id=?').get(skey, user.id);
   return !!db.prepare('SELECT 1 FROM guardians WHERE parent_id=? AND skey=?').get(user.id, skey);
 }
 function listFor(user) {
   const q = user.role === 'student' ? ['SELECT * FROM students WHERE user_id=?', [user.id]]
     : user.role === 'parent' ? ['SELECT s.* FROM students s JOIN guardians g ON g.skey=s.skey WHERE g.parent_id=?', [user.id]]
-    : ['SELECT * FROM students', []];
+    : ['SELECT * FROM students WHERE grp IS ?', [grpOf(user)]];
   const out = {}; for (const r of db.prepare(q[0]).all(...q[1])) out[r.skey] = view(user.role, r); return out;
 }
-function linkByCode(parentId, code) {
-  const s = db.prepare('SELECT skey FROM students WHERE code=?').get(str(code, 12)); if (!s) return null;
+function linkByCode(parentId, code, grp = null) {
+  const s = db.prepare('SELECT skey FROM students WHERE code=? AND grp IS ?').get(str(code, 12), grp); if (!s) return null;
   db.prepare('INSERT OR IGNORE INTO guardians VALUES(?,?)').run(parentId, s.skey); return s.skey;
 }
 
@@ -157,16 +167,8 @@ if (process.argv[2] === 'reset-code') {
 
 /* للعرض والتحكيم: node server.js seed-demo  (يُنشئ حسابات وبيانات تجريبية واضحة التسمية) */
 if (process.argv[2] === 'seed-demo') { seedDemo(); process.exit(0); }
-function seedDemo() {
-  const mk = (name, role) => {
-    const ex = db.prepare('SELECT id FROM users WHERE name=? AND role=?').get(name, role); if (ex) return ex.id;
-    const salt = crypto.randomBytes(16).toString('hex');
-    return Number(db.prepare('INSERT INTO users(name,role,salt,hash,created_at) VALUES(?,?,?,?,?)').run(name, role, salt, hashPw('demo1234', salt), now()).lastInsertRowid);
-  };
-  const N = 'تلميذ تجريبي', sid = mk(N, 'student'), pid = mk('ولي تجريبي', 'parent'); mk('معلم تجريبي', 'teacher'); mk('أخصائي تجريبي', 'specialist');
-  const key = 's' + sid; let code = db.prepare('SELECT code FROM students WHERE skey=?').get(key)?.code;
-  if (!code) { code = newCode(); db.prepare('INSERT INTO students VALUES(?,?,?,?,?)').run(key, sid, code, '{}', now()); }
-  db.prepare('INSERT OR IGNORE INTO guardians VALUES(?,?)').run(pid, key);
+/* سجل عرض تجريبي (يُستعمل لحسابات العرض وللزائر) */
+function buildDemoRecord(N, TN, SN) {
   let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   const d = emptyRec(N), M = { skills: {}, conf: {}, review: [], streak: { days: 6, last: new Date().toISOString().slice(0, 10) }, prefs: { ls: 0.06, tint: 'cream' }, sessions: 0 };
   const SK = { pho: ['اكتشاف الصوت الأول', 'اكتشاف الصوت الأخير', 'دمج المقاطع', 'تجزئة الأصوات'], letters: ['المطابقة البصرية', 'الحرف المختلف', 'الحرف في الكلمة'], madd: ['المستوى 1', 'المستوى 2'], shadda: ['المستوى 1', 'المستوى 2'] };
@@ -189,10 +191,23 @@ function seedDemo() {
     md.attempts++; md.bestScore = Math.max(md.bestScore, a); md.stars = Math.max(md.stars, a >= 90 ? 3 : a >= 70 ? 2 : a >= 50 ? 1 : 0); md.completed = md.completed || a >= 70; md.lastAttempt = date; md.level = placement ? (a >= 66 ? 2 : 1) : (a >= 80 && L < 3 ? L + 1 : a < 50 && L > 1 ? L - 1 : L); lvl[mid] = md.level; d.stars += c;
   }
   d.badges = 3; d.model = M;
-  d.homeTasks = [{ id: 'dt1', text: 'قراءة صفحة من قصة قصيرة بصوت عالٍ ثلاث مرات هذا الأسبوع (بيانات تجريبية)', from: 'teacher', by: 'معلم تجريبي', date: now() - 4 * 864e5, done: true, doneAt: now() - 2 * 864e5, parentNote: 'قرأها بحماس' }, { id: 'dt2', text: 'لعبة البحث عن الكلمات التي تبدأ بحرف الباء في البيت (بيانات تجريبية)', from: 'specialist', by: 'أخصائي تجريبي', date: now() - 864e5, done: false, parentNote: '' }];
+  d.homeTasks = [{ id: 'dt1', text: 'قراءة صفحة من قصة قصيرة بصوت عالٍ ثلاث مرات هذا الأسبوع (بيانات تجريبية)', from: 'teacher', by: TN, date: now() - 4 * 864e5, done: true, doneAt: now() - 2 * 864e5, parentNote: 'قرأها بحماس' }, { id: 'dt2', text: 'لعبة البحث عن الكلمات التي تبدأ بحرف الباء في البيت (بيانات تجريبية)', from: 'specialist', by: SN, date: now() - 864e5, done: false, parentNote: '' }];
   d.parentLogs = [{ id: 'dl1', date: now() - 3 * 864e5, minutes: 15, mood: 'good', note: 'استمتع بلعبة الحروف' }, { id: 'dl2', date: now() - 864e5, minutes: 10, mood: 'ok', note: 'تعب قليلًا في الأخير' }];
-  d.teacherNotes = [{ id: 'dn1', name: 'معلم تجريبي', text: 'يشارك بحماس ويحتاج وقتًا أطول عند قراءة الجمل (بيانات تجريبية)', date: now() - 5 * 864e5 }];
-  d.messages = [{ id: 'dm1', channel: 'teacher', role: 'teacher', name: 'معلم تجريبي', text: 'تقدّم ملحوظ هذا الأسبوع، أحسنتم.', date: now() - 2 * 864e5 }];
+  d.teacherNotes = [{ id: 'dn1', name: TN, text: 'يشارك بحماس ويحتاج وقتًا أطول عند قراءة الجمل (بيانات تجريبية)', date: now() - 5 * 864e5 }];
+  d.messages = [{ id: 'dm1', channel: 'teacher', role: 'teacher', name: TN, text: 'تقدّم ملحوظ هذا الأسبوع، أحسنتم.', date: now() - 2 * 864e5 }];
+  return d;
+}
+function seedDemo() {
+  const mk = (name, role) => {
+    const ex = db.prepare('SELECT id FROM users WHERE name=? AND role=?').get(name, role); if (ex) return ex.id;
+    const salt = crypto.randomBytes(16).toString('hex');
+    return Number(db.prepare('INSERT INTO users(name,role,salt,hash,created_at) VALUES(?,?,?,?,?)').run(name, role, salt, hashPw('demo1234', salt), now()).lastInsertRowid);
+  };
+  const N = 'تلميذ تجريبي', sid = mk(N, 'student'), pid = mk('ولي تجريبي', 'parent'); mk('معلم تجريبي', 'teacher'); mk('أخصائي تجريبي', 'specialist');
+  const key = 's' + sid; let code = db.prepare('SELECT code FROM students WHERE skey=?').get(key)?.code;
+  if (!code) { code = newCode(); db.prepare('INSERT INTO students(skey,user_id,code,data,updated_at) VALUES(?,?,?,?,?)').run(key, sid, code, '{}', now()); }
+  db.prepare('INSERT OR IGNORE INTO guardians VALUES(?,?)').run(pid, key);
+  const d = buildDemoRecord(N, 'معلم تجريبي', 'أخصائي تجريبي');
   db.prepare('UPDATE students SET data=?,updated_at=? WHERE skey=?').run(JSON.stringify(d), now(), key);
   console.log('تم إنشاء حسابات تجريبية (كلمة المرور لجميعها: demo1234):\n  تلميذ تجريبي | ولي تجريبي | معلم تجريبي | أخصائي تجريبي\nرمز ربط الطفل: ' + code + '\nالبيانات تجريبية مولَّدة آليًا لأغراض العرض فقط.');
 }
@@ -266,32 +281,81 @@ async function callAI(prompt, max) {
   } finally { clearTimeout(t); }
 }
 
+
+/* ---------- الدخول كزائر: مساحة تجريبية معزولة تضم الأدوار الأربعة وبيانات عرض جاهزة، تُحذف تلقائيًا ---------- */
+const GUEST_TTL = (Number(process.env.GUEST_HOURS) || 6) * 36e5;
+const MAX_GUESTS = Number(process.env.MAX_GUESTS) || 300;
+const GUEST_PER_HOUR = Number(process.env.GUEST_PER_HOUR) || 8;
+const GUEST_AI_LIMIT = process.env.GUEST_AI_LIMIT === undefined ? 6 : Math.max(0, Number(process.env.GUEST_AI_LIMIT) || 0);
+const GUEST_NAMES = { student: 'تلميذ زائر', parent: 'ولي زائر', teacher: 'معلم زائر', specialist: 'أخصائي زائر' };
+const guestTries = new Map();
+const clientIp = req => ((req.headers['x-forwarded-for'] || '').split(',').pop() || '').trim() || req.socket.remoteAddress || '?';
+function purgeGuest(id) { db.prepare('DELETE FROM users WHERE guest_group=?').run(id); db.prepare('DELETE FROM guests WHERE id=?').run(id); }
+function purgeGuests() { for (const g of db.prepare('SELECT id FROM guests WHERE expires<?').all(now())) purgeGuest(g.id); }
+function createGuest() {
+  purgeGuests();
+  if (db.prepare('SELECT COUNT(*) c FROM guests').get().c >= MAX_GUESTS) return null;
+  const gid = crypto.randomBytes(6).toString('hex'), expires = now() + GUEST_TTL; let suffix;
+  for (;;) { suffix = String(crypto.randomInt(1000, 10000)); if (!ROLES.some(r => db.prepare('SELECT 1 FROM users WHERE name=? AND role=?').get(`${GUEST_NAMES[r]} ${suffix}`, r))) break; }
+  const ids = {}; db.exec('BEGIN');
+  try {
+    db.prepare('INSERT INTO guests(id,created_at,expires) VALUES(?,?,?)').run(gid, now(), expires);
+    for (const r of ROLES) {
+      /* كلمة مرور عشوائية لا يعرفها أحد: لا يمكن الدخول لهذه الحسابات إلا عبر جلسة يُنشئها الخادم */
+      ids[r] = Number(db.prepare('INSERT INTO users(name,role,salt,hash,created_at,guest_group) VALUES(?,?,?,?,?,?)').run(`${GUEST_NAMES[r]} ${suffix}`, r, crypto.randomBytes(16).toString('hex'), crypto.randomBytes(64).toString('hex'), now(), gid).lastInsertRowid);
+    }
+    const sname = `${GUEST_NAMES.student} ${suffix}`, skey = 'g' + gid;
+    db.prepare('INSERT INTO students(skey,user_id,code,data,updated_at,grp) VALUES(?,?,?,?,?,?)').run(skey, ids.student, newCode(), JSON.stringify(buildDemoRecord(sname, `${GUEST_NAMES.teacher} ${suffix}`, `${GUEST_NAMES.specialist} ${suffix}`)), now(), gid);
+    db.prepare('INSERT INTO guardians VALUES(?,?)').run(ids.parent, skey);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  return { gid, expires, ids };
+}
+
 /* ---------- المسارات ---------- */
 const routes = {
+  'POST /api/guest': (req, b) => {
+    const ip = clientIp(req), t = guestTries.get(ip) || { n: 0, at: now() }; if (now() - t.at > 36e5) { t.n = 0; t.at = now(); }
+    if (t.n >= GUEST_PER_HOUR) return [429, { error: 'محاولات دخول كزائر كثيرة، حاول بعد قليل' }];
+    guestTries.set(ip, t); t.n++;
+    const role = ROLES.includes(b.role) ? b.role : 'student', g = createGuest();
+    if (!g) return [503, { error: 'عدد الزوّار الحاليين كبير، حاول بعد قليل' }];
+    const u = db.prepare('SELECT * FROM users WHERE id=?').get(g.ids[role]);
+    return [200, { token: startSession(u.id, g.expires), user: userPayload(u) }];
+  },
+  'POST /api/guest/switch': (req, b, ip, user) => {
+    if (!user.guest_group) return [403, { error: 'متاح للزائر فقط' }];
+    if (!ROLES.includes(b.role)) return [400, { error: 'دور غير صحيح' }];
+    const g = db.prepare('SELECT expires FROM guests WHERE id=?').get(user.guest_group), u = db.prepare('SELECT * FROM users WHERE guest_group=? AND role=?').get(user.guest_group, b.role);
+    if (!g || g.expires < now() || !u) return [401, { error: 'انتهت الزيارة، ابدأ زيارة جديدة' }];
+    const m = /^Bearer (\S+)$/.exec(req.headers.authorization || ''); db.prepare('DELETE FROM sessions WHERE token=?').run(sha(m[1]));
+    return [200, { token: startSession(u.id, g.expires), user: userPayload(u) }];
+  },
   'POST /api/register': (req, b, ip) => {
     const name = str(b.name, 80).trim(), role = b.role, pw = str(b.password, 200);
     if (!name || !ROLES.includes(role)) return [400, { error: 'بيانات غير صحيحة' }];
     if (pw.length < 6) return [400, { error: 'كلمة المرور 6 أحرف على الأقل' }];
     if ((role === 'teacher' || role === 'specialist') && !safeEq(str(b.code, 40).toUpperCase(), INVITE[role])) return [403, { error: 'رمز الدعوة غير صحيح' }];
     let student = null;
-    if (role === 'parent') { student = db.prepare('SELECT skey FROM students WHERE code=?').get(str(b.code, 12)); if (!student) return [400, { error: 'رمز ربط الطفل غير صحيح (تجده في حساب التلميذ)' }]; }
+    if (role === 'parent') { student = db.prepare('SELECT skey FROM students WHERE code=? AND grp IS NULL').get(str(b.code, 12)); if (!student) return [400, { error: 'رمز ربط الطفل غير صحيح (تجده في حساب التلميذ)' }]; }
     if (db.prepare('SELECT 1 FROM users WHERE name=? AND role=?').get(name, role)) return [409, { error: 'هذا الاسم مسجّل مسبقًا في هذه المساحة' }];
     const salt = crypto.randomBytes(16).toString('hex');
     const id = Number(db.prepare('INSERT INTO users(name,role,salt,hash,created_at) VALUES(?,?,?,?,?)').run(name, role, salt, hashPw(pw, salt), now()).lastInsertRowid);
-    if (role === 'student') db.prepare('INSERT INTO students VALUES(?,?,?,?,?)').run('s' + id, id, newCode(), JSON.stringify(emptyRec(name)), now());
+    if (role === 'student') db.prepare('INSERT INTO students(skey,user_id,code,data,updated_at) VALUES(?,?,?,?,?)').run('s' + id, id, newCode(), JSON.stringify(emptyRec(name)), now());
     if (role === 'parent') db.prepare('INSERT INTO guardians VALUES(?,?)').run(id, student.skey);
     return [200, { token: startSession(id), user: userPayload({ id, name, role }) }];
   },
   'POST /api/login': (req, b, ip) => {
     if (throttled(ip)) return [429, { error: 'محاولات كثيرة، حاول بعد قليل' }];
     const u = db.prepare('SELECT * FROM users WHERE name=? AND role=?').get(str(b.name, 80).trim(), b.role);
-    if (!u || !safeEq(hashPw(str(b.password, 200), u.salt), u.hash)) { tries.get(ip).n++; return [401, { error: 'الاسم أو كلمة المرور غير صحيحة' }]; }
+    if (!u || u.guest_group || !safeEq(hashPw(str(b.password, 200), u.salt), u.hash)) { tries.get(ip).n++; return [401, { error: 'الاسم أو كلمة المرور غير صحيحة' }]; }
     return [200, { token: startSession(u.id), user: userPayload(u) }];
   },
-  'POST /api/logout': (req, b, ip, user) => { const m = /^Bearer (\S+)$/.exec(req.headers.authorization || ''); db.prepare('DELETE FROM sessions WHERE token=?').run(sha(m[1])); return [200, { ok: true }]; },
+  'POST /api/logout': (req, b, ip, user) => { const m = /^Bearer (\S+)$/.exec(req.headers.authorization || ''); db.prepare('DELETE FROM sessions WHERE token=?').run(sha(m[1])); if (user.guest_group) purgeGuest(user.guest_group); /* إنهاء الزيارة = حذف المساحة التجريبية */ return [200, { ok: true }]; },
   'POST /api/reset-code': (req, b, ip, user) => {
+    if (user.guest_group) return [403, { error: 'غير متاح في وضع الزائر' }];
     const tr = b.role; if (!ISSUE[user.role]?.includes(tr)) return [403, { error: 'غير مسموح لك بإصدار رمز لهذا الدور' }];
-    const t = db.prepare('SELECT id FROM users WHERE name=? AND role=?').get(str(b.name, 80).trim(), tr); if (!t) return [404, { error: 'الحساب غير موجود' }];
+    const t = db.prepare('SELECT id FROM users WHERE name=? AND role=? AND guest_group IS NULL').get(str(b.name, 80).trim(), tr); if (!t) return [404, { error: 'الحساب غير موجود' }];
     if (user.role === 'parent' && !db.prepare('SELECT 1 FROM guardians g JOIN students s ON s.skey=g.skey WHERE g.parent_id=? AND s.user_id=?').get(user.id, t.id)) return [403, { error: 'هذا الحساب غير مرتبط بك' }];
     return [200, { code: makeResetCode(t.id), minutes: 30 }];
   },
@@ -299,18 +363,20 @@ const routes = {
     if (throttled(ip)) return [429, { error: 'محاولات كثيرة، حاول بعد قليل' }];
     const fail = () => { tries.get(ip).n++; return [400, { error: 'الرمز غير صحيح أو منتهي' }]; };
     const pw = str(b.password, 200); if (pw.length < 6) return [400, { error: 'كلمة المرور 6 أحرف على الأقل' }];
-    const u = db.prepare('SELECT id FROM users WHERE name=? AND role=?').get(str(b.name, 80).trim(), b.role); if (!u) return fail();
+    const u = db.prepare('SELECT id FROM users WHERE name=? AND role=? AND guest_group IS NULL').get(str(b.name, 80).trim(), b.role); if (!u) return fail();
     const r = db.prepare('SELECT hash,expires FROM reset_codes WHERE user_id=?').get(u.id);
     if (!r || r.expires < now() || !safeEq(sha(str(b.code, 20).trim().toUpperCase()), r.hash)) return fail();
     setPassword(u.id, pw); return [200, { ok: true }];
   },
   'POST /api/change-password': (req, b, ip, user) => {
+    if (user.guest_group) return [403, { error: 'غير متاح في وضع الزائر' }];
     const u = db.prepare('SELECT * FROM users WHERE id=?').get(user.id), pw = str(b.password, 200);
     if (!safeEq(hashPw(str(b.old, 200), u.salt), u.hash)) return [401, { error: 'كلمة المرور الحالية غير صحيحة' }];
     if (pw.length < 6) return [400, { error: 'كلمة المرور الجديدة 6 أحرف على الأقل' }];
     setPassword(u.id, pw); return [200, { token: startSession(u.id) }];
   },
   'DELETE /api/account': (req, b, ip, user) => {
+    if (user.guest_group) return [403, { error: 'غير متاح في وضع الزائر. أنهِ الزيارة بدلًا من ذلك' }];
     const u = db.prepare('SELECT * FROM users WHERE id=?').get(user.id);
     if (!safeEq(hashPw(str(b.password, 200), u.salt), u.hash)) return [401, { error: 'كلمة المرور غير صحيحة' }];
     if (user.role === 'parent') for (const g of db.prepare('SELECT s.skey,s.data FROM guardians g JOIN students s ON s.skey=g.skey WHERE g.parent_id=?').all(user.id)) {
@@ -323,6 +389,7 @@ const routes = {
     if (!AI_KEY) return [503, { error: 'المساعد الذكي غير مفعّل على هذا الخادم' }];
     const T = TASKS[b.task]; if (!T || !T.roles.includes(user.role)) return [403, { error: 'غير مسموح' }];
     const recent = (aiUse.get(user.id) || []).filter(t => now() - t < 36e5); if (recent.length >= 20) return [429, { error: 'بلغت حدّ الطلبات في الساعة (20)' }];
+    if (user.guest_group) { const g = db.prepare('SELECT ai_used FROM guests WHERE id=?').get(user.guest_group); if (!g || g.ai_used >= GUEST_AI_LIMIT) return [429, { error: 'بلغت حدّ تجربة المساعد الذكي في وضع الزائر (' + GUEST_AI_LIMIT + ' طلبات). أنشئ حسابًا لاستعماله بحرية' }]; }
     let d = {}, x = str(b.param, 300).replace(/[<>]/g, '').trim();
     if (b.task === 'student_story') { x = str(b.param, 4).trim(); if (!/^[\u0621-\u064A]$/.test(x)) return [400, { error: 'اختر حرفًا عربيًا' }]; }
     else if (T.data !== false) {
@@ -331,17 +398,18 @@ const routes = {
       d = JSON.parse(row.data);
     }
     aiUse.set(user.id, [...recent, now()]);
+    if (user.guest_group) db.prepare('UPDATE guests SET ai_used=ai_used+1 WHERE id=?').run(user.guest_group);
     try { const text = await callAI(T.p(d, x, user.role), T.max); if (T.json) { const j = T.parse(text); return j ? [200, { json: j }] : [502, { error: 'تعذر تفسير رد المساعد، حاول مرة أخرى' }]; } return [200, { text }]; } catch (e) { console.error('AI:', e.message); return [502, { error: 'تعذر الحصول على رد من المساعد، حاول لاحقًا' }]; }
   },
   'GET /api/me': (req, b, ip, user) => [200, { user: userPayload(user) }],
   'GET /api/students': (req, b, ip, user) => [200, { students: listFor(user) }],
   'POST /api/link': (req, b, ip, user) => {
     if (user.role !== 'parent') return [403, { error: 'غير مسموح' }];
-    return linkByCode(user.id, b.code) ? [200, { ok: true }] : [404, { error: 'رمز الربط غير صحيح' }];
+    return linkByCode(user.id, b.code, grpOf(user)) ? [200, { ok: true }] : [404, { error: 'رمز الربط غير صحيح' }];
   },
   'DELETE /api/data': (req, b, ip, user) => {
     if (user.role !== 'specialist') return [403, { error: 'غير مسموح' }];
-    for (const r of db.prepare('SELECT skey,data FROM students').all()) db.prepare('UPDATE students SET data=?,updated_at=? WHERE skey=?').run(JSON.stringify(emptyRec(JSON.parse(r.data).name)), now(), r.skey);
+    for (const r of db.prepare('SELECT skey,data FROM students WHERE grp IS ?').all(grpOf(user))) db.prepare('UPDATE students SET data=?,updated_at=? WHERE skey=?').run(JSON.stringify(emptyRec(JSON.parse(r.data).name)), now(), r.skey);
     return [200, { ok: true }];
   }
 };
@@ -363,7 +431,7 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     try {
       const b = body ? JSON.parse(body) : {}, ip = req.socket.remoteAddress || '?', key = `${req.method} ${p}`;
-      const open = ['POST /api/register', 'POST /api/login', 'POST /api/reset-password'].includes(key);
+      const open = ['POST /api/register', 'POST /api/login', 'POST /api/reset-password', 'POST /api/guest'].includes(key);
       const user = open ? null : authUser(req);
       if (!open && !user) return send(res, 401, { error: 'انتهت الجلسة، سجّل الدخول من جديد' });
       if (routes[key]) return Promise.resolve(routes[key](req, b, ip, user)).then(([c, o]) => send(res, c, o)).catch(e => { console.error(e); send(res, 500, { error: 'خطأ في الخادم' }); });
@@ -379,10 +447,12 @@ const server = http.createServer((req, res) => {
     } catch (e) { console.error(e); send(res, 400, { error: 'طلب غير صالح' }); }
   });
 });
+purgeGuests(); setInterval(purgeGuests, 15 * 6e4).unref();
 if (process.env.AUTO_SEED && !db.prepare('SELECT 1 FROM users LIMIT 1').get()) { seedDemo(); console.log('AUTO_SEED: أُنشئت حسابات العرض التجريبية'); }
 server.listen(PORT, () => {
   console.log(`\nديسليكسيا (CDI-4 PRO) يعمل على: http://localhost:${PORT}`);
   console.log(`قاعدة البيانات: ${DB_FILE}`);
   console.log(`المساعد الذكي: ${AI_KEY ? 'مفعّل (' + AI_MODEL + ')' : 'غير مفعّل (عيّن ANTHROPIC_API_KEY)'}`);
+  console.log(`الدخول كزائر: مفعّل (مدة الزيارة ${GUEST_TTL / 36e5} ساعات، حدّ المساعد الذكي ${GUEST_AI_LIMIT} طلبات لكل زيارة)`);
   console.log(`رمز دعوة المعلم: ${INVITE.teacher}   |   رمز دعوة الأخصائي: ${INVITE.specialist}\n`);
 });

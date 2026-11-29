@@ -1,6 +1,6 @@
 {
   "name": "cdi4-pro",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "برنامج تأهيل عسر القراءة الذكي «ديسليكسيا»: واجهة + خادم + قاعدة بيانات SQLite",
   "main": "server.js",
   "scripts": { "start": "node --no-warnings server.js",
